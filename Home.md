@@ -27,7 +27,7 @@ To enable the plugin with 3 TCP listeners:
 $ sbatch --iso-netns-listeners=3 myjob.sh
 ```
 
-### Proxy Configuration
+### Proxy Configuration (Optional)
 
 Setting up specific proxy addresses.  This is a one-to-one mapping of source to destination IP:port (i.e. access 192.168.1.1:8080 by contacting 192.168.1.1:8080).
 ```
@@ -50,7 +50,7 @@ host.example.net
 
 The HTTP proxy is not well-tested at the moment.
 
-### Optional parameters
+### Additional Parameters (Optional)
 
 `--iso-netns-options` can be used to pass optional information to the setup script or through to the job.  The plugin does not use this information and instead just passes it through.
 
