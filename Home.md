@@ -18,6 +18,10 @@ optional /path/to/your/slurm/spank_iso_netns.so setup_script=/path/to/your/spank
 
 Install the setup script and modify it if needed.  It includes some example code for a `veth` pair that can be removed (and _should_ be removed if you're not using it).
 
+Other things to install:
+* node.js (needed for the included HTTP proxy, if you choose to use that)
+* socat (needed for outbound "proxies" other than the HTTP proxy)
+
 ## How to Use From sbatch
 
 ### Simple Example
@@ -56,7 +60,7 @@ The HTTP proxy is not well-tested at the moment.
 
 Example:
 ```
-$ sbatch --iso-netns-listeners=3 --iso-netns-options="super_not_secret_option,What is this for❓,I like 🥓"
+$ sbatch --iso-netns-listeners=3 --iso-netns-options="I like 🥓,super_not_secret_option,What is this for❓"
 ```
 
 ### Output Environment Variables
@@ -103,7 +107,7 @@ LISTEN    0         1                  0.0.0.0:3389             0.0.0.0:*       
 #
 ```
 
-These three ports in the example are **inaccessible** outside of the namespace.  **The ports cannot be accessed even by the _same user_ on the _same host_** unless the user is somehow placed inside the network namespace.  That means that the user who submitted the job has no way of accessing the ports from the three processes listed above unless there is something to proxy those connections, something we call "listeners" in this plugin.
+These three ports in the example are **inaccessible** outside of the namespace.  **The ports cannot be accessed even by the _same user_ on the _same host_** unless the user is somehow placed inside the network namespace.  That means that the user who submitted the job has no way of accessing the ports from the three processes listed above unless there is something to proxy those connections.
 
 ### Listeners (For Inbound Connections)
 
@@ -118,7 +122,12 @@ SPANK_ISO_NETNS_LISTENING_PROTO_0=tcp
 
 `0` is the number of the listener in this example.  In this example, you have file descriptor number 13, with TCP port 44857.  If you have multiple programs needing listeners, you can choose which of the listeners you want to assign to what program.  It was assumed that you'll want a random port since there are presumably many jobs running and you don't want conflicts.  The plugin binds to port 0 and lets the kernel choose the port.
 
-Now, how do you use this file descriptor in your program?  It depends!  Quite a few programs take a file descriptor number (`13` in the example above) in lieu of an IP and port to listen on.  Key terms to search for are "fd", "inetd", "listen", and others (though you have to watch out between programs that are expecting an already accept()ed socket or one that is only listen()ing).  If your program supports it, great!  Otherwise you may need an intermediary like socat or others.
+Now, how do you use this file descriptor in your program?  It depends!  Quite a few programs take a file descriptor number (`13` in the example above) in lieu of an IP and port to listen on.  Key terms to search for are "fd", "file descriptor", "inetd", "listen", "systemd socket activation", "[sd_listen_fds](https://www.freedesktop.org/software/systemd/man/latest/sd_listen_fds.html)", and others (though you have to watch out for the difference between programs that are expecting an already accept()ed socket or one that is only listen()ing).  Sometimes there are undocumented features that you have to read the source code for.  For example, stunnel supports sd_listen_fds() but it's completely undocumented at the time of this writing
+
+_UNRELATED: To save you some trouble should you ever use sd_listen_fds(), just know that bash's exec forks before exec. That means LISTEN_PID won't be correct when you call your target program. A workaround is something like this example: `exec perl -e '$ENV{LISTEN_FDS}=1; $ENV{LISTEN_PID}=$$; exec("stunnel", $ENV{stunnelconf_path})`. You can set up fds with `exec 3>&-; exec 3>&"$SPANK_ISO_NETNS_LISTENING_FD_0"-`._
+
+
+If your program supports it, great!  Otherwise you may need an intermediary like socat or others.
 
 To clarify how this works, look at the following pseudo-code that is typical of TCP connections:
 ```c
@@ -126,7 +135,7 @@ socket()
 bind()
 listen()
 while (accept()) {
-...do stuff...
+  ...do stuff...
 }
 ```
 
@@ -140,7 +149,7 @@ listen()
 Your program can then pick up where spank_iso_netns left off by using the same file descriptor and doing the remainder:
 ```c
 while (accept()) {
-...do stuff...
+  ...do stuff...
 }
 ```
 
@@ -150,9 +159,11 @@ You just need to figure out how to pass the file descriptor number to your progr
 
 Isolation is great and all, but you may need external connections for license servers or other resources.  veth NIC pairs would certainly be an option and can be done using the setup script.  However, the preferred way is to use the `--iso-netns-proxies` option.  For example, `--iso-netns-proxies="tcp@192.168.1.1:8080,tcp@10.0.0.1:443"`
 
-What this does may be confusing.  The plugin opens a port in the inner namespace then reenters the outer namespace to launch socat using that file descriptor.  Now, socat is on the outside and can make requests to the specified IP address while still listening on the inside.  socat only makes connections to a specific IP and port.  What's fun is that socat is also _listening_ on the target IP and port using that file descriptor that was opened in the inner namespace.
+What this does may be confusing, but it's just the opposite direction of the listeners.  The plugin opens a port in the inner namespace then reenters the outer namespace to launch socat using that file descriptor.  Now, socat is on the outside and can make requests to the specified IP address while still listening on the inside.
 
-When you need to talk to 10.0.0.1:443:443 from inside the namespace, simply talk to 10.0.0.1:443.  That's where socat's listening file descriptor is listening.  When socat proxies the connection, it then talks out from _outside_ that namespace to 10.0.0.1:443.  This makes it so you don't have to do any mapping.  This trick works because of `ip route add local 0.0.0.0/0 dev lo` being run in the setup script so that the kernels respond on all IPv4 IPs.
+socat only makes connections to a specific IP and port.  What's fun is that socat is also _listening_ on the target IP and port using that file descriptor that was opened in the inner namespace.
+
+When you need to talk to 10.0.0.1:443:443 from inside the namespace, simply talk to 10.0.0.1:443.  That's where socat's listening file descriptor is listening.  When socat proxies the connection, it then talks out from _outside_ that namespace to 10.0.0.1:443.  This makes it so you don't have to do any mapping.  This trick works because of `ip route add local 0.0.0.0/0 dev lo` being run in the setup script so that the kernel responds on all IPv4 IP addresses.
 
 It's also worth noting that we run `sysctl -w net.ipv4.ip_unprivileged_port_start=0` inside the inner namespace so that (ONLY in the namespace) unprivileged processes can listen to any port.  That also helps for programs like smbd so that they can listen on well-known ports.
 
@@ -160,7 +171,7 @@ It's also worth noting that we run `sysctl -w net.ipv4.ip_unprivileged_port_star
 
 In addition to the proxy approach above, there is also a simple HTTP proxy.  [Tinyproxy](https://tinyproxy.github.io/) seems like a good proxy for this purpose, but it does not support passing in a file descriptor at the time of this writing.  It would probably be relatively easy to add this support, but an LLM was quicker.  The problem with proxies is that there are several good but complicated ones that would work, and there are thousands of simple ones online.  Finding a decent one that also supported listening on an existing file descriptor proved to be difficult.  An LLM was easy.
 
-The included node.js HTTP proxy was 100% written with an LLM.  Buyer beware.  It is also not well-tested at the moment.
+The included node.js HTTP proxy was 100% written with an LLM.  It is also not well-tested at the moment.  Buyer beware.
 
 ## Setup Script
 
